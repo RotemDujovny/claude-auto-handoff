@@ -221,6 +221,22 @@ describe('auto-handoff', () => {
     expect(calls.seeded[0]?.split('\n').length).toBe(1)
   })
 
+  test('a clear whose SessionStart never seeds does not lock the new session: first tool call seeds it', async ($, on) => {
+    const calls = engine(on, { tokens: 165_000 })
+    await turnEnd($)
+    await settle(() => calls.cleared > 0)
+    // No SessionStart: the new session id sits next to a stale pending.
+    const r = await $.tool.call({ tool: 'Bash', command: 'ls' } as never)
+    expect('deny' in r).toBe(false)
+    await $.turn.complete(TURN) // the seed prompt cannot go out from tool.call; it goes at turn end
+    await settle(() => calls.seeded.length > 0)
+    expect(calls.seeded.length).toBe(1)
+    expect(calls.written['/home/test/.claude/state/auto-handoff/auto-handoff.log']).toContain('missed seed new=new-session-1 from=old-session')
+    expect('deny' in await $.tool.call({ tool: 'Bash', command: 'ls' } as never)).toBe(false)
+    await $.classic.SessionStart({ source: 'clear' }) // a late event must not seed twice
+    expect(calls.seeded.length).toBe(1)
+  })
+
   const SESSION_FILE = '/home/test/.claude/state/auto-handoff/old-session.session.txt'
   const BRIEF = '/home/test/.claude/state/auto-handoff/old-session.md'
 

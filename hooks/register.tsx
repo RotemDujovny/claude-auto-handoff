@@ -489,12 +489,70 @@ async function warnTightThreshold($: EngineInterface, sessionId: string) {
 }
 
 
+// A prompt cannot be submitted from tool.call, turn.step or prompt.submit (host check), so a missed
+// seed found there waits here until turn.complete.
+let deferredSeed: { text: string; p: Pending } | undefined
+
+function sendSeed($: EngineInterface, text: string, p: Pending) {
+  $.prompt.submit({ text }).catch((err: unknown) => {
+    handedFrom = undefined
+    failed($, 'the seed prompt was rejected', `paste the brief path to carry on: ${p.briefPath}`)
+    return log($, `seed rejected ${String(err)}`)
+  })
+}
+
+async function seed($: EngineInterface, p: Pending, defer = false) {
+  try {
+    const newSession = await $.session.id()
+    seededSession = newSession
+    floor = undefined
+    unmeasured = 0
+    await $.store.set(`fired:${p.oldSession}`, `seeded:${newSession}`)
+    await log($, `seeding new=${newSession} from=${p.oldSession}`)
+    handedFrom = { session: p.oldSession, tokens: p.tokens, link: p.link, problem: p.problem }
+    steps($, [briefStep(p.problem), { mark: 'done', text: 'cleared' }, { mark: 'spin', text: 'starting the fresh session' }])
+    const own = await storedLineage($, p.oldSession)
+    const prior = own ? own.depth : 1
+    lineage = { from: p.oldSession, chain: p.chain, depth: prior !== undefined ? prior + 1 : undefined }
+    await $.store.set(`lineage:${newSession}`, lineage)
+    // The old brief learns where it went, and its chain's pages link forward.
+    try {
+      const old = parseBrief(await $.fs.read(p.briefPath) as string)
+      // viewer: the page link, read by the status line script for the session it handed off to.
+      await $.fs.write(p.briefPath, withHeader({ ...old.header, to: newSession, ...(p.link ? { viewer: p.link } : {}) }, old.body))
+      const briefDir = p.briefPath.replace(/\/[^/]+$/, '')
+      await viewer($, briefDir, `${briefDir}/pages`, p.oldSession)
+    } catch (err) {
+      await log($, `viewer forward link failed ${String(err)}`)
+    }
+    // One line on screen; the model reads the brief from disk. A full brief as the
+    // seed showed up as a wall of text the person never wrote.
+    const text = `${SEED_PREFIX} ${short(p.oldSession)}. The previous session hit its context limit and was cleared. Read the brief at ${p.briefPath} before doing anything else${p.link ? ` (readable copy: ${p.link})` : ''} and follow its Instructions section. Open your first reply with the line "↪ Handoff from session ${short(p.oldSession)}".`
+    if (defer) deferredSeed = { text, p }
+    else sendSeed($, text, p)
+  } catch (err) {
+    await log($, `seed error ${String(err)}`)
+  }
+}
+
+// A new session id with a stale pending means SessionStart never reached the seed (the 2026-12-16
+// lock: every tool call denied). Seed from here, once, so a missed clear event cannot lock a session.
+async function missedSeed($: EngineInterface, sessionId: string, defer = true) {
+  if (!pending || pending.oldSession === sessionId) return
+  const p = pending
+  pending = undefined
+  await log($, `missed seed new=${sessionId} from=${p.oldSession}; seeding now`)
+  await seed($, p, defer)
+}
+
 export const register: Register = (on, options) => {
   cfg = parseConfig(options)
   on('turn.complete', async ($, e, next) => {
     const r = await next(e)
     try {
       if (!e.agentId) await keepServing($)
+      if (!e.agentId && pending) await missedSeed($, await $.session.id(), false)
+      if (deferredSeed) { const d = deferredSeed; deferredSeed = undefined; sendSeed($, d.text, d.p) }
       if (e.agentId || inFlight || pending) return r // subagent turns fire turn.complete too
       const tokens = (await $.session.usage()).context.tokens
       if (tokens === undefined) return r
@@ -528,6 +586,7 @@ export const register: Register = (on, options) => {
     if (!e.agentId) {
       try {
         const sessionId = await $.session.id()
+        await missedSeed($, sessionId)
         const tokens = (await $.session.usage()).context.tokens
         const projected = (tokens ?? 0) + unmeasured
         const threshold = await hardFor($, sessionId)
@@ -551,6 +610,7 @@ export const register: Register = (on, options) => {
   // crosses the threshold, end the turn here and hand off instead of sending a request
   // that may overflow the window.
   on('turn.step', async function* ($, e, next) {
+    if (!e.agentId && pending) await missedSeed($, await $.session.id()).catch(() => {})
     if (!e.agentId && !inFlight && !pending && e.index > 0) {
       try {
         const tokens = (await $.session.usage()).context.tokens
@@ -631,6 +691,7 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
+    if (pending) await missedSeed($, await $.session.id()).catch(() => {})
     if (e.origin && USER_ORIGINS.has(e.origin.kind)) {
       unattended = 0
       if (pausedSession) hidePanel($) // the pause panel's "send a message to resume" is done
@@ -662,40 +723,7 @@ export const register: Register = (on, options) => {
     if (e.source !== 'clear' || !pending) return r
     const p = pending
     pending = undefined
-    try {
-      const newSession = await $.session.id()
-      seededSession = newSession
-      floor = undefined
-      unmeasured = 0
-      await $.store.set(`fired:${p.oldSession}`, `seeded:${newSession}`)
-      await log($, `seeding new=${newSession} from=${p.oldSession}`)
-      handedFrom = { session: p.oldSession, tokens: p.tokens, link: p.link, problem: p.problem }
-      steps($, [briefStep(p.problem), { mark: 'done', text: 'cleared' }, { mark: 'spin', text: 'starting the fresh session' }])
-      const own = await storedLineage($, p.oldSession)
-      const prior = own ? own.depth : 1
-      lineage = { from: p.oldSession, chain: p.chain, depth: prior !== undefined ? prior + 1 : undefined }
-      await $.store.set(`lineage:${newSession}`, lineage)
-      // The old brief learns where it went, and its chain's pages link forward.
-      try {
-        const old = parseBrief(await $.fs.read(p.briefPath) as string)
-        // viewer: the page link, read by the status line script for the session it handed off to.
-        await $.fs.write(p.briefPath, withHeader({ ...old.header, to: newSession, ...(p.link ? { viewer: p.link } : {}) }, old.body))
-        const briefDir = p.briefPath.replace(/\/[^/]+$/, '')
-        await viewer($, briefDir, `${briefDir}/pages`, p.oldSession)
-      } catch (err) {
-        await log($, `viewer forward link failed ${String(err)}`)
-      }
-      // One line on screen; the model reads the brief from disk. A full brief as the
-      // seed showed up as a wall of text the person never wrote.
-      const text = `${SEED_PREFIX} ${short(p.oldSession)}. The previous session hit its context limit and was cleared. Read the brief at ${p.briefPath} before doing anything else${p.link ? ` (readable copy: ${p.link})` : ''} and follow its Instructions section. Open your first reply with the line "↪ Handoff from session ${short(p.oldSession)}".`
-      $.prompt.submit({ text }).catch((err: unknown) => {
-        handedFrom = undefined
-        failed($, 'the seed prompt was rejected', `paste the brief path to carry on: ${p.briefPath}`)
-        return log($, `seed rejected ${String(err)}`)
-      })
-    } catch (err) {
-      await log($, `seed error ${String(err)}`)
-    }
+    await seed($, p)
     return r
   })
 }
