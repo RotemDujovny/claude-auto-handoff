@@ -12,6 +12,12 @@ Uncommitted changes to files this session touched, services restarted, anything 
 ## Decisions Made
 Concrete choices: values, file paths, approach names.
 
+## User Corrections
+Every correction or rule the user gave this session about style, language or process, quoted verbatim. Omit if none.
+
+## Rejected Options
+What was proposed and the user turned down, and why.
+
 ## Key Assumptions to Verify
 One bullet per assumption: "<claim> — verify with: <exact command>".
 

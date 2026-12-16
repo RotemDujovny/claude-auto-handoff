@@ -11,7 +11,7 @@ export function renderTemplate(template: string, flags: Record<string, boolean>)
     .trim()
 }
 
-/** The "## " headings a template asks for, as Haiku should write them. */
+/** The "## " headings a template asks for, as the writer should write them. */
 export function sectionHeadings(template: string): string[] {
   return [...template.matchAll(/^## (.+)$/gm)].map(m => `## ${m[1]!.trim()}`)
 }

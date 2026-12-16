@@ -3,8 +3,9 @@ import { renderTemplate, sectionHeadings } from './templates.ts'
 
 // Brief building.
 // Files, commits, issues and the last real request come from the transcript in code;
-// Haiku only writes the judgment sections. Its reply is checked, and the facts alone
-// stand in when it fails.
+// the session itself writes the judgment sections (it knows the conversation best), or Sonnet
+// does from a trimmed transcript when the session could not. The text is checked, and the facts
+// alone stand in when both fail.
 
 const MAX_MESSAGES = 120
 const MAX_MSG_CHARS = 2_000
@@ -74,7 +75,7 @@ export function extractFacts(messages: readonly SessionMessage[], ignoreFiles?: 
   return { filesModified: [...files].slice(-20), commits: commits.slice(-10), issues: [...issues].slice(-15), lastUserMessage }
 }
 
-/** The transcript as Haiku reads it. Harness signals are labelled so they are not taken for the user. */
+/** The transcript as Sonnet reads it. Harness signals are labelled so they are not taken for the user. */
 export function renderTranscript(messages: readonly SessionMessage[]): string {
   const lines = messages.slice(-MAX_MESSAGES).map(m => {
     const role = m.role === 'user' && m.text.trim() && !userText(m) ? 'system signal (not the user)' : m.role
@@ -90,7 +91,7 @@ function list(items: string[], empty: string): string {
   return items.length ? items.map(i => `- ${i}`).join('\n') : empty
 }
 
-// The only token figures the brief may use. Haiku once wrote "burned its 200k budget" for a
+// The only token figures the brief may use. A model once wrote "burned its 200k budget" for a
 // session at 93k because the prompt held no numbers at all.
 function handoffNumbersBlock(f: Facts): string {
   const lines = []
@@ -123,6 +124,16 @@ export function briefPrompt(messages: readonly SessionMessage[], facts: Facts, t
   return `## Extracted Facts\n${factsBlock(facts)}\n\n## Conversation\n${renderTranscript(messages)}\n\n---\n\n${template.trim()}`
 }
 
+/** The prompt submitted into the session itself: write the judgment sections to `path`, update project-context.md, stop. */
+export function sessionBriefPrompt(path: string, facts: Facts, template: string): string {
+  return `[auto-handoff] System-triggered handoff, not a user request. This session is near its context limit and will be cleared next. Do exactly this, in order, and nothing else:
+1. If project-context.md exists in the working directory (or clearly should), update it with the current state, decisions and open items.
+2. Write the brief's judgment sections to ${path} with the Write tool, following the template and rules below. "The conversation" there means this session.
+3. Make no other tool calls. Then end the turn with one short line.
+
+## Extracted Facts\n${factsBlock(facts)}\n\n---\n\n${template.trim()}`
+}
+
 /** A reply that holds none of the template's sections is a dialogue fragment, not a brief. */
 export function isValidBrief(text: string, template: string): boolean {
   return sectionHeadings(template).some(h => text.includes(h))
@@ -146,10 +157,12 @@ export type BriefContext = {
   transcript: string
   /** The instructions template, rendered at the top of the brief. */
   instructions: string
+  /** Who wrote the judgment sections: 'session' (the session itself) or 'fallback' (Sonnet). */
+  writer?: 'session' | 'fallback'
 }
 
-export function assembleBrief(ctx: BriefContext, facts: Facts, haiku: string | undefined): string {
-  const header = `${renderTemplate(ctx.instructions, { priority: haiku ? hasUnansweredLastRequest(haiku) : false })}
+export function assembleBrief(ctx: BriefContext, facts: Facts, judgment: string | undefined): string {
+  const header = `${renderTemplate(ctx.instructions, { priority: judgment ? hasUnansweredLastRequest(judgment) : false })}
 
 ## Session Handoff Brief
 
@@ -157,9 +170,9 @@ export function assembleBrief(ctx: BriefContext, facts: Facts, haiku: string | u
 - **Transcript:** \`${ctx.transcript}\`
 
 ## How to Use This Brief
-${haiku ? 'Haiku wrote the judgment sections from conversation text with tool output abbreviated. The facts sections came from tool calls in code.' : 'Haiku did not return a usable brief, so this holds only facts extracted in code. Read the transcript for the rest.'} Treat every line as a starting point, not a fact. Before acting on anything here, spawn a subagent to verify: run git status, gh pr view, or Read the file directly. If a fact is missing, grep the transcript before asking the user.`
-  // A valid Haiku brief already quotes the last request in its own section.
-  return [header, haiku?.trim(), factsBlock(facts, !haiku)].filter(Boolean).join('\n\n')
+${!judgment ? 'No usable judgment sections were written, so this holds only facts extracted in code. Read the transcript for the rest.' : ctx.writer === 'session' ? 'The session itself wrote the judgment sections before it was cleared. The facts sections came from tool calls in code.' : 'Sonnet wrote the judgment sections from conversation text with tool output abbreviated. The facts sections came from tool calls in code.'} Treat every line as a starting point, not a fact. Before acting on anything here, verify it with your own direct commands (Read, grep, git status), not with subagents. If a fact is missing, grep the transcript before asking the user.`
+  // A valid brief already quotes the last request in its own section.
+  return [header, judgment?.trim(), factsBlock(facts, !judgment)].filter(Boolean).join('\n\n')
 }
 
 // A token figure: "93k", "93.1k", "93,105 tokens", "93105 tokens".
@@ -168,8 +181,8 @@ const TOKEN_FIGURE = /\b(\d{1,4}(?:\.\d+)?)k\b|\b(\d{1,3}(?:,\d{3})+|\d{4,7})(?=
 const figureValue = (k?: string, whole?: string) => k !== undefined ? Number(k) * 1000 : Number(whole!.replace(/,/g, ''))
 
 /**
- * Marks every token figure in Haiku's text that the Handoff Numbers block does not hold, within
- * rounding to the nearest thousand. The template asks Haiku to copy those numbers; this makes it a
+ * Marks every token figure in the brief's text that the Handoff Numbers block does not hold, within
+ * rounding to the nearest thousand. The template asks the writer to copy those numbers; this makes it a
  * rule. Figures are marked, not removed, so the next session sees what was claimed and that it is
  * unchecked. With no numbers block, every figure is marked.
  */

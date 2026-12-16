@@ -3,6 +3,8 @@
 **PRIORITY: The "Last Request from the User" section below is not yet answered. Answer that request as your first action.**
 {{/priority}}
 
+Before other work, read project-context.md and HANDOFF.md in the working directory if they exist.
+
 This turn was triggered by the system, not by a user. No one asked a question. Do not summarize or restate this brief; the user can read it themselves.
 {{#priority}}Do the PRIORITY request and nothing else.{{/priority}}
 {{^priority}}If the brief includes in-progress or pending work, continue that work immediately. Otherwise reply with at most two sentences: confirm you have the context and are ready to continue.{{/priority}}

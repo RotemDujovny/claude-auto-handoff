@@ -1,5 +1,5 @@
 import type { EngineInterface, Register, Timer } from 'claude-code'
-import { assembleBrief, briefPrompt, extractFacts, isValidBrief, markUnverifiedFigures } from './brief.ts'
+import { assembleBrief, briefPrompt, extractFacts, isValidBrief, markUnverifiedFigures, sessionBriefPrompt } from './brief.ts'
 import { chainOf, parseBrief, renderPage, viewerLink, withHeader } from './viewer.ts'
 import type { Entry } from './viewer.ts'
 import { SERVER_JS, parseAddress } from './server.ts'
@@ -8,8 +8,10 @@ import type { Line, Panel } from './panel.tsx'
 import { BRIEF_DIR, DEFAULTS, LAST_RESORT_INSTRUCTIONS, MIN_HEADROOM, SEED_PREFIX, TEMPLATES, expand, k, linkify, parseConfig, short } from './config.ts'
 import type { Config, TemplateKey } from './config.ts'
 
-// At the token threshold, Haiku writes a handoff brief, the mod runs /clear, then seeds the
-// fresh session with a pointer to the brief. Interactive terminal sessions only: where a
+// At the soft threshold (checked at turn end) the mod asks the session itself to write the brief's
+// judgment sections to a file; on the next turn end it reads them. Past the hard threshold there is
+// no room for that, and Sonnet writes them instead (as it does when the file is missing or
+// invalid). Then the mod runs /clear and seeds the fresh session with a pointer to the brief. Interactive terminal sessions only: where a
 // wrapper pipes the session and owns the context limit (DISABLE_AUTO_COMPACT), the mod only logs.
 
 let cfg: Config = DEFAULTS
@@ -21,7 +23,7 @@ const CHARS_PER_TOKEN = 4
 // as "⚠ auto-handoff:", which reads as an error.
 const LOG = `~/${BRIEF_DIR}/auto-handoff.log`
 
-// problem: why the brief is facts only, when Haiku's summary was unusable.
+// problem: why the brief is facts only, when no judgment text was usable.
 type Pending = { oldSession: string; briefPath: string; tokens: number; chain: string; link: string; problem?: string }
 
 
@@ -194,32 +196,57 @@ async function storedLineage($: EngineInterface, sessionId: string): Promise<Lin
   }
 }
 
-async function handoff($: EngineInterface, sessionId: string, tokens: number, threshold: number) {
+// The session-written judgment text; a prompt asks for it at the soft threshold.
+const sessionFile = (home: string | undefined, sessionId: string) => `${home}/${BRIEF_DIR}/${sessionId}.session.txt`
+
+// The numbers and facts the brief carries, shared by the session's prompt and the final brief.
+async function buildFacts($: EngineInterface, sessionId: string, tokens: number, threshold: number) {
+  const own = sessionId === seededSession && lineage ? lineage : await storedLineage($, sessionId)
+  const messages = await $.session.messages()
+  const facts = extractFacts(messages, cfg.ignoreFiles)
+  const { base, source } = await configured($)
+  const soft = await thresholdFor($, sessionId)
+  facts.handoffTokens = tokens
+  facts.threshold = threshold
+  facts.thresholdSource = (soft > base ? `${source} (${k(base)}), raised to leave ${k(MIN_HEADROOM)} above the starting size` : source) + (threshold > soft ? ', plus the hardThreshold margin' : '')
+  if (sessionId === seededSession && floor !== undefined) facts.seededSessionStartSize = floor
+  facts.unattendedCount = unattended
+  // A session with no lineage starts its chain. One seeded before depth existed stays unknown.
+  const depth = own ? own.depth : 1
+  if (depth !== undefined) facts.depth = depth
+  return { own, messages, facts, depth }
+}
+
+// fromSession: the session was asked to write its brief to sessionFile; its text is used when it
+// is valid, else Sonnet writes the judgment sections from the transcript.
+async function handoff($: EngineInterface, sessionId: string, tokens: number, threshold: number, fromSession = false) {
   try {
-    const own = sessionId === seededSession && lineage ? lineage : await storedLineage($, sessionId)
-    const messages = await $.session.messages()
-    const facts = extractFacts(messages, cfg.ignoreFiles)
-    const { base, source } = await configured($)
-    facts.handoffTokens = tokens
-    facts.threshold = threshold
-    facts.thresholdSource = threshold > base ? `${source} (${k(base)}), raised to leave ${k(MIN_HEADROOM)} above the starting size` : source
-    if (sessionId === seededSession && floor !== undefined) facts.seededSessionStartSize = floor
-    facts.unattendedCount = unattended
-    // A session with no lineage starts its chain. One seeded before depth existed stays unknown.
-    const depth = own ? own.depth : 1
-    if (depth !== undefined) facts.depth = depth
+    // The figures in the session's file came from the prompt, so the checks use those.
+    const asked = fromSession ? await $.store.get(`writing:${sessionId}`) as { tokens?: number; threshold?: number } | undefined : undefined
+    if (typeof asked?.tokens === 'number' && typeof asked.threshold === 'number') { tokens = asked.tokens; threshold = asked.threshold }
+    const { own, messages, facts, depth } = await buildFacts($, sessionId, tokens, threshold)
     const briefTemplate = await template($, 'briefTemplate')
-    const result = await $.model.complete({
-      model: 'haiku',
-      system: 'You summarize coding sessions into precise handoff briefs.',
-      prompt: briefPrompt(messages, facts, briefTemplate),
-      maxTokens: 4_000,
-      timeoutMs: 60_000,
-    })
-    // A failed, empty or sectionless reply falls back to the facts.
-    const text = result.isAnswered ? result.text : ''
-    const problem = !result.isAnswered ? result.reason : !text.trim() ? 'empty' : !isValidBrief(text, briefTemplate) ? 'no-sections' : undefined
-    if (problem) await log($, `haiku brief unusable session=${sessionId} reason=${problem}; using facts-only brief`)
+    let text = fromSession ? await readText($, sessionFile(await homeDir($), sessionId)) ?? '' : ''
+    let writer: 'session' | 'fallback' = 'session'
+    if (text && !isValidBrief(text, briefTemplate)) {
+      await log($, `session brief invalid session=${sessionId}; asking sonnet`)
+      text = ''
+    } else if (fromSession && !text) await log($, `session brief missing session=${sessionId}; asking sonnet`)
+    let problem: string | undefined
+    if (!text) {
+      writer = 'fallback'
+      const result = await $.model.complete({
+        model: 'sonnet',
+        system: 'You summarize coding sessions into precise handoff briefs.',
+        prompt: briefPrompt(messages, facts, briefTemplate),
+        maxTokens: 4_000,
+        timeoutMs: 60_000,
+      })
+      // A failed, empty or sectionless reply falls back to the facts.
+      text = result.isAnswered ? result.text : ''
+      problem = !result.isAnswered ? result.reason : !text.trim() ? 'empty' : !isValidBrief(text, briefTemplate) ? 'no-sections' : undefined
+      if (problem) await log($, `sonnet brief unusable session=${sessionId} reason=${problem}; using facts-only brief`)
+    }
     const checked = markUnverifiedFigures(text, facts)
     if (!problem && checked.flagged.length) await log($, `brief figures not in Handoff Numbers session=${sessionId}: ${checked.flagged.join(', ')}`)
     const home = await homeDir($)
@@ -229,6 +256,7 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
       // Claude Code keeps transcripts under the cwd with every non-alphanumeric character as '-'.
       transcript: transcriptPath ?? `~/.claude/projects/${cwd.replace(/[^a-zA-Z0-9]/g, '-')}/${sessionId}.jsonl`,
       instructions: await template($, 'instructionsTemplate') || LAST_RESORT_INSTRUCTIONS,
+      writer,
     }, facts, problem ? undefined : checked.text)
     const briefDir = `${home}/${BRIEF_DIR}`
     const briefPath = `${briefDir}/${sessionId}.md`
@@ -255,14 +283,19 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
   }
 }
 
-// Shared by turn.complete and turn.step: the fired, kill-switch and loop-guard checks, then
-// the handoff itself. Returns true when a handoff started.
-async function tryHandoff($: EngineInterface, sessionId: string, tokens: number, threshold: number, via: string): Promise<boolean> {
+// Shared by turn.complete, turn.step and session.compact: the fired, kill-switch and loop-guard
+// checks, then the handoff itself. Returns true when a handoff started. asSession (soft threshold,
+// turn.complete only): ask the session to write its brief, and do the handoff on the next turn end.
+// A session in 'session-writing' state is past the soft step: this call finishes its handoff,
+// reading its file when there is one.
+async function tryHandoff($: EngineInterface, sessionId: string, tokens: number, threshold: number, via: string, asSession = false): Promise<boolean> {
   const fired = await $.store.get(`fired:${sessionId}`)
+  const writing = fired === 'session-writing'
+  if (writing && asSession) return false
   // Every caller checks inFlight first, so a 'briefing' marker seen here is an orphan: the
   // module reloaded mid-handoff and the brief never landed. Retry instead of going quiet.
   if (fired === 'briefing') await log($, `stale briefing marker session=${sessionId} (mod reloaded mid-handoff); retrying`)
-  else if (fired) return false
+  else if (fired && !writing) return false
 
   const pane = await paneVar($)
   if (pane) {
@@ -272,7 +305,7 @@ async function tryHandoff($: EngineInterface, sessionId: string, tokens: number,
   }
 
   // Not marked fired: once the user types, the next turn can hand off.
-  if (unattended >= cfg.maxUnattended) {
+  if (!writing && unattended >= cfg.maxUnattended) {
     if (pausedSession !== sessionId) {
       pausedSession = sessionId
       await log($, `loop guard session=${sessionId}: ${unattended} handoffs with no user prompt; paused until one`)
@@ -281,16 +314,39 @@ async function tryHandoff($: EngineInterface, sessionId: string, tokens: number,
     }
     return false
   }
-  unattended++
+  if (!writing) unattended++
 
-  inFlight = true
   gated = undefined
-  await $.store.set(`fired:${sessionId}`, 'briefing')
   await log($, `threshold session=${sessionId} tokens=${tokens} threshold=${threshold} via=${via}`)
-  showPanel($, { header: { mark: 'spin', text: `auto-handoff · ${k(tokens)} / ${k(threshold)}` }, steps: [{ mark: 'spin', text: 'writing brief' }] },
-    `context ${k(tokens)} is past ${k(threshold)}: handing off`)
+  showPanel($, { header: { mark: 'spin', text: `auto-handoff · ${k(tokens)} / ${k(threshold)}` }, steps: [{ mark: 'spin', text: asSession ? 'session writing brief' : 'writing brief' }] },
+    writing ? undefined : `context ${k(tokens)} is past ${k(threshold)}: handing off`)
+  if (asSession) {
+    try {
+      const path = sessionFile(await homeDir($), sessionId)
+      const { facts } = await buildFacts($, sessionId, tokens, threshold)
+      const text = sessionBriefPrompt(path, facts, await template($, 'briefTemplate'))
+      // Empty, so a file from a cancelled attempt is never read as this one's (empty fails isValidBrief).
+      await $.fs.write(path, '')
+      await $.store.set(`writing:${sessionId}`, { tokens, threshold })
+      await $.store.set(`fired:${sessionId}`, 'session-writing')
+      // Not awaited: the prompt's turn runs after this hook returns.
+      $.prompt.submit({ text }).catch(async (err: unknown) => {
+        await $.store.set(`fired:${sessionId}`, '')
+        failed($, 'the brief prompt was rejected', 'this session keeps going and tries again after the next turn')
+        await log($, `session brief prompt rejected ${String(err)}`)
+      })
+      return true
+    } catch (err) {
+      await $.store.set(`fired:${sessionId}`, '')
+      failed($, 'no brief written', 'this session keeps going and tries again after the next turn')
+      await log($, `session brief prompt error session=${sessionId} ${String(err)}`)
+      return false
+    }
+  }
+  inFlight = true
+  await $.store.set(`fired:${sessionId}`, 'briefing')
   // Not awaited: the brief can take a while and /clear only runs once the session is idle.
-  handoff($, sessionId, tokens, threshold).finally(() => { inFlight = false })
+  handoff($, sessionId, tokens, threshold, writing).finally(() => { inFlight = false })
   return true
 }
 
@@ -309,7 +365,21 @@ async function paneVar($: EngineInterface): Promise<string | undefined> {
 async function canHandOff($: EngineInterface, sessionId: string): Promise<boolean> {
   if (unattended >= cfg.maxUnattended || await paneVar($)) return false
   const fired = await $.store.get(`fired:${sessionId}`)
-  return !fired || fired === 'briefing'
+  return !fired || fired === 'briefing' || fired === 'session-writing'
+}
+
+// The soft threshold is where the session writes its own brief; this is where it has no room to,
+// so tool calls are refused and Sonnet writes it. The same distance above whatever soft line applies.
+async function hardFor($: EngineInterface, sessionId: string): Promise<number> {
+  return await thresholdFor($, sessionId) + Math.max(0, cfg.hardThreshold - cfg.threshold)
+}
+
+// What a session in 'session-writing' state may still do: write its brief file, and read or edit
+// project-context.md in its working directory.
+async function isBriefWrite($: EngineInterface, sessionId: string, e: { tool: string; file_path?: unknown }): Promise<boolean> {
+  if (typeof e.file_path !== 'string') return false
+  if (e.tool === 'Write' && e.file_path === sessionFile(await homeDir($), sessionId)) return true
+  return ['Read', 'Edit', 'Write'].includes(e.tool) && e.file_path === `${await $.session.cwd()}/project-context.md`
 }
 
 // The panel above the prompt. A module variable rather than $.state: $.state does not survive
@@ -439,8 +509,11 @@ export const register: Register = (on, options) => {
         return r
       }
       const threshold = await thresholdFor($, sessionId)
-      if (tokens < threshold && gated !== sessionId) return r
-      await tryHandoff($, sessionId, tokens, threshold, gated === sessionId ? 'turn.complete gated' : 'turn.complete')
+      const hard = await hardFor($, sessionId)
+      // A session in 'session-writing' state just ended its writing turn: finish the handoff.
+      if (await $.store.get(`fired:${sessionId}`) === 'session-writing') await tryHandoff($, sessionId, tokens, tokens >= hard ? hard : threshold, 'turn.complete session-written')
+      else if (tokens >= hard || gated === sessionId) await tryHandoff($, sessionId, tokens, hard, gated === sessionId ? 'turn.complete gated' : 'turn.complete hard')
+      else if (tokens >= threshold) await tryHandoff($, sessionId, tokens, threshold, 'turn.complete', true)
     } catch (err) {
       await log($, `turn.complete error ${String(err)}`)
     }
@@ -448,7 +521,7 @@ export const register: Register = (on, options) => {
   })
 
   // Tool output lands in the next request; count it before that request is sent. Past the
-  // threshold, refuse the call instead: one step of parallel reads took a session from 67k to
+  // hard threshold, refuse the call instead: one step of parallel reads took a session from 67k to
   // 437k with no request in between for turn.step to stop. A refused call never runs; the
   // next request trips turn.step and the handoff goes through the normal path.
   on('tool.call', async ($, e, next) => {
@@ -457,8 +530,10 @@ export const register: Register = (on, options) => {
         const sessionId = await $.session.id()
         const tokens = (await $.session.usage()).context.tokens
         const projected = (tokens ?? 0) + unmeasured
-        const threshold = await thresholdFor($, sessionId)
-        if (inFlight || pending || (tokens !== undefined && projected >= threshold && await canHandOff($, sessionId))) {
+        const threshold = await hardFor($, sessionId)
+        // The writing turn's own tool calls: a session asked to write its brief must be able to.
+        const writing = await $.store.get(`fired:${sessionId}`) === 'session-writing'
+        if (!(writing && await isBriefWrite($, sessionId, e as { tool: string; file_path?: unknown })) && (inFlight || pending || (tokens !== undefined && projected >= threshold && await canHandOff($, sessionId)))) {
           if (!inFlight && !pending) gated = sessionId
           await log($, `tool refused session=${sessionId} tool=${e.tool} projected=${projected} threshold=${threshold}`)
           return { deny: `[auto-handoff] Not run: the context is past the handoff threshold (${k(projected)} ≥ ${k(threshold)}). This session is handing off to a fresh one, which will redo this call. Make no more tool calls.` }
@@ -483,7 +558,7 @@ export const register: Register = (on, options) => {
         const isSeedTurn = sessionId === seededSession && floor === undefined
         if (tokens !== undefined && !isSeedTurn) {
           const projected = tokens + unmeasured
-          const threshold = await thresholdFor($, sessionId)
+          const threshold = await hardFor($, sessionId)
           const isGated = gated === sessionId
           if ((projected >= threshold || isGated) && await tryHandoff($, sessionId, projected, threshold, `turn.step measured=${tokens}${isGated ? ' gated' : ''}`)) {
             unmeasured = 0
@@ -526,7 +601,7 @@ export const register: Register = (on, options) => {
     try {
       const sessionId = await $.session.id()
       const tokens = ((await $.session.usage()).context.tokens ?? 0) + unmeasured
-      const threshold = await thresholdFor($, sessionId)
+      const threshold = await hardFor($, sessionId)
       await log($, `auto-compact session=${sessionId} projected=${tokens}`)
       if (await tryHandoff($, sessionId, tokens, threshold, 'session.compact')) {
         unmeasured = 0
@@ -560,6 +635,17 @@ export const register: Register = (on, options) => {
       unattended = 0
       if (pausedSession) hidePanel($) // the pause panel's "send a message to resume" is done
       pausedSession = undefined
+      // A typed prompt ends the brief-writing state: the session is not fired, so a later turn tries again.
+      try {
+        const sessionId = await $.session.id()
+        if (await $.store.get(`fired:${sessionId}`) === 'session-writing') {
+          await $.store.set(`fired:${sessionId}`, '')
+          hidePanel($)
+          await log($, `session brief cancelled by a user prompt session=${sessionId}`)
+        }
+      } catch (err) {
+        await log($, `prompt.submit error ${String(err)}`)
+      }
     }
     return next(e)
   })

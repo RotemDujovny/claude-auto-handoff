@@ -1,7 +1,7 @@
 {
   "name": "auto-handoff",
   "version": "0.8.6",
-  "description": "Hands a Claude Code session off to a fresh one before the context fills: a Haiku-written brief, /clear, and a seed that points the new session at the brief.",
+  "description": "Hands a Claude Code session off to a fresh one before the context fills: a session-written brief (Sonnet as the fallback), /clear, and a seed that points the new session at the brief.",
   "author": {
     "name": "Alex Hillman",
     "url": "https://github.com/alexknowshtml"
@@ -15,6 +15,12 @@
       "description": "Context size that triggers a handoff. AUTO_HANDOFF_TOKENS overrides it for a test run. A seeded session hands off no sooner than 40k past its starting size; the panel above the prompt says so when this is set lower.",
       "default": 160000
     },
+    "hardThreshold": {
+      "type": "number",
+      "title": "Hard handoff threshold (tokens)",
+      "description": "Past this size there is no room for the session to write its own brief: tool calls are refused and Sonnet writes the brief instead. Default: the handoff threshold plus 30000. Leave blank for that.",
+      "required": false
+    },
     "maxConsecutiveHandoffs": {
       "type": "number",
       "title": "Handoffs in a row without a message",
@@ -24,7 +30,7 @@
     "briefTemplate": {
       "type": "string",
       "title": "Brief template file",
-      "description": "Markdown file that tells Haiku which sections to write. Created with the defaults on first run; edit it to change the brief.",
+      "description": "Markdown file that tells the model which sections to write. Created with the defaults on first run; edit it to change the brief.",
       "default": "~/.claude/auto-handoff/brief.md"
     },
     "instructionsTemplate": {
