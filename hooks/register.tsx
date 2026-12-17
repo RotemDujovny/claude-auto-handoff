@@ -269,6 +269,7 @@ async function handoff($: EngineInterface, sessionId: string, tokens: number, th
     steps($, [briefStep(problem), { mark: 'spin', text: 'clearing' }])
     await $.store.set(`fired:${sessionId}`, problem ? `clearing-facts-only:${problem}` : 'clearing')
     await log($, `brief written ${briefPath} (${brief.length} chars); queueing /clear`)
+    void seedAfterClear($)
     $.command.run({ command: 'clear' }).catch(async (err: unknown) => {
       pending = undefined
       // fired stays 'clearing', so this session does not try again; it carries on as it is.
@@ -541,8 +542,31 @@ async function missedSeed($: EngineInterface, sessionId: string, defer = true) {
   if (!pending || pending.oldSession === sessionId) return
   const p = pending
   pending = undefined
-  await log($, `missed seed new=${sessionId} from=${p.oldSession}; seeding now`)
+  await log($, `missed seed${defer ? '' : ' (timer)'} new=${sessionId} from=${p.oldSession}; seeding now`)
   await seed($, p, defer)
+}
+
+// Self-driven fallback: no hook has to fire. Recheck every few seconds, up to ~30s, for a new
+// session id next to a stale pending, then seed at once (outside any hook, so no deferral).
+declare const setTimeout: (fn: () => void, ms: number) => unknown
+const RECHECK_MS = 2000
+const RECHECKS = 15
+async function seedAfterClear($: EngineInterface) {
+  const old = pending?.oldSession
+  for (let i = 0; i < RECHECKS && pending && pending.oldSession === old; i++) {
+    await new Promise<void>(r => setTimeout(r, RECHECK_MS))
+    if (!pending || pending.oldSession !== old) return
+    try {
+      const id = await $.session.id()
+      if (id !== old) return await missedSeed($, id, false)
+    } catch { /* keep waiting */ }
+  }
+  if (pending && pending.oldSession === old) {
+    const p = pending
+    pending = undefined
+    failed($, 'the fresh session did not start', `type "תמשיך" there; the brief is at ${p.briefPath}`)
+    await log($, `clear not seen after ${RECHECKS * RECHECK_MS}ms; gave up`)
+  }
 }
 
 export const register: Register = (on, options) => {

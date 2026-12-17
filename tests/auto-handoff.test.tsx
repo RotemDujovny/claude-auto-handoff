@@ -237,6 +237,28 @@ describe('auto-handoff', () => {
     expect(calls.seeded.length).toBe(1)
   })
 
+  test('a clear with no SessionStart and no other event: the timer fallback seeds once', async ($, on) => {
+    const calls = engine(on, { tokens: 165_000 })
+    await turnEnd($)
+    await settle(() => calls.cleared > 0)
+    for (let i = 0; i < 80 && !calls.seeded.length; i++) await new Promise(r => setTimeout(r, 50))
+    expect(calls.seeded.length).toBe(1)
+    expect(calls.written['/home/test/.claude/state/auto-handoff/auto-handoff.log']).toContain('missed seed (timer)')
+    await $.classic.SessionStart({ source: 'clear' })
+    await $.turn.complete(TURN)
+    expect(calls.seeded.length).toBe(1)
+  })
+
+  test('SessionStart arriving normally: the timer fallback does not seed again', async ($, on) => {
+    const calls = engine(on, { tokens: 165_000 })
+    await turnEnd($)
+    await settle(() => calls.cleared > 0)
+    await $.classic.SessionStart({ source: 'clear' })
+    await settle(() => calls.seeded.length > 0)
+    await new Promise(r => setTimeout(r, 2600))
+    expect(calls.seeded.length).toBe(1)
+  })
+
   const SESSION_FILE = '/home/test/.claude/state/auto-handoff/old-session.session.txt'
   const BRIEF = '/home/test/.claude/state/auto-handoff/old-session.md'
 
