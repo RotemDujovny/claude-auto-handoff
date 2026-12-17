@@ -61,10 +61,9 @@ function engine(on: On, opts: { tokens: number; files?: Record<string, string>; 
   const calls: Calls = { compacts: 0, steps: 0, cleared: 0, seeded: [], written: {}, completes: 0, tokens: opts.tokens, prompts: [], toasts: [], ran: 0, asked: [], models: [], sh: 0, node: [] }
   let sessionId = 'old-session'
   let clears = 0
-  mock.env(on, { HOME: '/home/test', ...(opts.env ?? {}) })
+  mock.env(on, { HOME: '/home/test', ...(opts.platform === 'windows' ? { OS: 'Windows_NT' } : {}), ...(opts.env ?? {}) })
   clock = mock.clock(on) // the panel's spinner and collapse timers
   on('session.surfaces', async () => ({ value: opts.surfaces ?? ['terminal'] }))
-  on('session.info', async () => ({ value: { platform: opts.platform ?? 'linux' } }))
   on('ui.render', { component: 'AbovePrompt' }, async ($, e) => { // the engine draws nothing in the band
     const { Box } = $.ui.resolve(e)
     return <Box />
@@ -416,7 +415,7 @@ describe('auto-handoff', () => {
 
   test('the server launches through node from files, with no sh, and the link is served', async ($, on) => {
     const calls = engine(on, { tokens: 165_000, platform: 'macos' })
-    await $.turn.complete(TURN)
+    await turnEnd($)
     await settle(() => calls.cleared > 0)
     await $.classic.SessionStart({ source: 'clear' })
     await settle(() => calls.seeded.length > 0)
@@ -432,7 +431,7 @@ describe('auto-handoff', () => {
   test('on Windows the server launches through node, nothing runs through sh, and the link is served', async ($, on) => {
     // On some Windows machines an `sh -c` call reaches cmd, whose mkdir litters the project (#4).
     const calls = engine(on, { tokens: 165_000, platform: 'windows' })
-    await $.turn.complete(TURN)
+    await turnEnd($)
     await settle(() => calls.cleared > 0)
     await $.classic.SessionStart({ source: 'clear' })
     await settle(() => calls.seeded.length > 0)

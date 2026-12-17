@@ -68,7 +68,7 @@ async function homeDir($: EngineInterface): Promise<string | undefined> {
 let windows: boolean | undefined
 async function isWindows($: EngineInterface): Promise<boolean> {
   if (windows === undefined) {
-    try { windows = (await $.session.info()).platform === 'windows' } catch { return false }
+    try { windows = (await $.env.get('OS')) === 'Windows_NT' } catch { return false }
   }
   return windows
 }
